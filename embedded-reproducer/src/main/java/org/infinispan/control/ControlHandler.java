@@ -44,6 +44,8 @@ public class ControlHandler implements Receiver {
    private final AgentFactory.Create factory;
    private Agent agent;
 
+   private volatile DelayedExecute delayedExecute = null;
+
    public ControlHandler(JChannel channel, AgentFactory.Create factory, Main.Scaler.ControlSection configuration, Runnable completionListener) {
       this.channel = channel;
       this.factory = factory;
@@ -84,14 +86,16 @@ public class ControlHandler implements Receiver {
          agent.populate();
       }
 
+      agent.showOccupancy();
+
       if (configuration.isIncludeLoad()) {
          LOG.info("Perform load test");
-         loadTest(ProtocolStep.WARMUP, agent.configuration().getWarmupDuration().multipliedBy(2));
-         loadTest(ProtocolStep.EXECUTE, agent.configuration().getTestDuration().multipliedBy(2));
-      }
-
-      if (!fullScale) {
-         scale(configuration.getScaleToSize(), Duration.ofDays(1));
+         loadTest(ProtocolStep.WARMUP, agent.configuration().getWarmupDuration().multipliedBy(2), false);
+         loadTest(ProtocolStep.EXECUTE, agent.configuration().getTestDuration().multipliedBy(2), !fullScale);
+      } else {
+         if (!fullScale) {
+            scale(configuration.getScaleToSize(), Duration.ofDays(1));
+         }
       }
 
       agent.showOccupancy();
@@ -195,28 +199,12 @@ public class ControlHandler implements Receiver {
       LOG.info(sb);
    }
 
-   private void loadTest(ProtocolStep step, Duration timeout) {
-      loadCollector.reset(channel.view().getMembers());
-
-      try {
-         send(null, step);
-      } catch (Throwable t) {
-         LOG.error("Failed to submit step {}", step, t);
-         return;
-      }
-
-      boolean allResults = loadCollector.waitForAllResponses(timeout.toMillis());
-      if (!allResults)
-         LOG.warn("Missing results from members: {}", loadCollector.getMissing());
-
-      if (step != ProtocolStep.EXECUTE)
-         return;
-
+   private void collectResults(Map<Address, Metric> results, TimeWindow scaleTimeWindow) {
       StringBuilder sb = new StringBuilder("Load test summary:").append(System.lineSeparator());
 
       long totalReqs = 0, totalTime = 0, longestTime = 0;
       long totalPuts = 0, totalGets = 0;
-      for (Map.Entry<Address, Metric> entry : loadCollector.getResults().entrySet()) {
+      for (Map.Entry<Address, Metric> entry : results.entrySet()) {
          Address mbr = entry.getKey();
          Metric result = entry.getValue();
 
@@ -240,11 +228,49 @@ public class ControlHandler implements Receiver {
 
       if (configuration.getOutputFile() != null) {
          LOG.info("Writing benchmark results to {}", configuration.getOutputFile());
-         writeOutputToFile(loadCollector.getResults(), (int) longestTime);
+         writeOutputToFile(results, (int) longestTime, scaleTimeWindow);
       }
    }
 
-   private void writeOutputToFile(Map<Address, Metric> result, int time) {
+   private void loadTest(ProtocolStep step, Duration timeout, boolean performScale) {
+      loadCollector.reset(channel.view().getMembers());
+      long loadStartedNs = System.nanoTime();
+      TimeWindow scaleDuration = TimeWindow.ZERO;
+
+      try {
+         send(null, step);
+      } catch (Throwable t) {
+         LOG.error("Failed to submit step {}", step, t);
+         return;
+      }
+
+      if (performScale) {
+         Duration settle = agent.configuration().getWarmupDuration();
+         LOG.info("Baseline period: {}", settle);
+         Util.sleep(settle.toMillis());
+
+         long scaleStartNs = System.nanoTime();
+         long scaleStartSecond = TimeUnit.NANOSECONDS.toSeconds(scaleStartNs - loadStartedNs);
+         LOG.info("Scaled triggered at load second {}", scaleStartSecond);
+         scale(configuration.getScaleToSize(), Duration.ofDays(1));
+
+         long scaleEndNs = System.nanoTime();
+         long scaleEndSecond = TimeUnit.NANOSECONDS.toSeconds(scaleEndNs - loadStartedNs);
+         LOG.info("State transfer completed at load second {}. Window seconds: [{}, {}]", scaleEndSecond, scaleStartSecond, scaleEndSecond);
+         scaleDuration = new TimeWindow(scaleStartSecond, scaleEndSecond);
+      }
+
+      boolean allResults = loadCollector.waitForAllResponses(timeout.toMillis());
+      if (!allResults)
+         LOG.warn("Missing results from members: {}", loadCollector.getMissing());
+
+      if (step != ProtocolStep.EXECUTE)
+         return;
+
+      collectResults(loadCollector.getResults(), scaleDuration);
+   }
+
+   private void writeOutputToFile(Map<Address, Metric> result, int time, TimeWindow scaleTimeWindow) {
       Path dataDirectory = Path.of(configuration.getOutputFile());
       if (!Files.isDirectory(dataDirectory)) {
          LOG.warn("Output path {} is not a directory. Skipping file write", configuration.getOutputFile());
@@ -253,8 +279,8 @@ public class ControlHandler implements Receiver {
 
       try (BufferedWriter reads = new BufferedWriter(new FileWriter(dataDirectory.resolve("reads.csv").toFile()));
            BufferedWriter writes = new BufferedWriter(new FileWriter(dataDirectory.resolve("writes.csv").toFile()))) {
-         writes.write("Time");
-         reads.write("Time");
+         writes.write("Time,phase");
+         reads.write("Time,phase");
          Set<Address> keys = result.keySet();
          for (Address address : keys) {
             writes.write(String.format(",%s", address));
@@ -265,8 +291,12 @@ public class ControlHandler implements Receiver {
          reads.newLine();
 
          for (int i = 0; i < time; i++) {
-            writes.write(Integer.toString(i));
-            reads.write(Integer.toString(i));
+            String phase = "stable";
+            if (scaleTimeWindow.isBetween(i))
+               phase = "transfer";
+
+            writes.write(i + "," + phase);
+            reads.write(i + "," + phase);
             for (Address key : keys) {
                Metric metric = result.get(key);
                reads.write(String.format(",%d", metric.getsAt(i)));
@@ -322,10 +352,15 @@ public class ControlHandler implements Receiver {
          }
          case EXECUTE -> {
             if (agent == null) {
-               replyResult(msg.src(), Metric.empty());
+               if (delayedExecute != null) {
+                  replyResult(msg.src(), Metric.empty());
+                  return;
+               }
+
+               delayedExecute = new DelayedExecute(System.nanoTime(), msg.src());
                return;
             }
-            agent.execute().whenComplete((m, t) -> {
+            agent.execute(0).whenComplete((m, t) -> {
                if (t != null)
                   LOG.error("Failed executing test", t);
                replyResult(msg.src(), m);
@@ -335,6 +370,17 @@ public class ControlHandler implements Receiver {
             ByteArrayDataInputStream in = new ByteArrayDataInputStream(buf, msg.getOffset() + 1, msg.getLength() - 1);
             int size = Util.objectFromStream(in);
             replyResult(msg.src(), scale(size));
+
+            if (delayedExecute != null) {
+               DelayedExecute de = delayedExecute;
+               delayedExecute = null;
+               int offset = (int) TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - de.receivedNs) + 1;
+               agent.execute(offset).whenComplete((m, t) -> {
+                  if (t != null)
+                     LOG.error("Failed executing test", t);
+                  replyResult(de.replyTo, m);
+               });
+            }
          }
          case SCALE_REPLY -> {
             ByteArrayDataInputStream in = new ByteArrayDataInputStream(buf, msg.getOffset() + 1, msg.getLength() - 1);
@@ -370,6 +416,16 @@ public class ControlHandler implements Receiver {
          LOG.error("Failed to reply steps to {}", sender, e);
       }
    }
+
+   private record TimeWindow(long startSecond, long endSecond) {
+      private static final TimeWindow ZERO = new TimeWindow(-1, -1);
+
+      public boolean isBetween(long second) {
+         return startSecond <= second && second <= endSecond;
+      }
+   }
+
+   private record DelayedExecute(long receivedNs, Address replyTo) { }
 
    @Override
    public void viewAccepted(View new_view) {

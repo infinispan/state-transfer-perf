@@ -30,13 +30,20 @@ import org.infinispan.commons.util.IntSets;
 import org.infinispan.commons.util.concurrent.AggregateCompletionStage;
 import org.infinispan.commons.util.concurrent.CompletionStages;
 import org.infinispan.configuration.cache.CacheMode;
+import org.infinispan.configuration.cache.Configuration;
 import org.infinispan.configuration.cache.ConfigurationBuilder;
 import org.infinispan.configuration.cache.IndexStorage;
+import org.infinispan.configuration.internal.PrivateCacheConfigurationBuilder;
 import org.infinispan.data.HumongousEntry;
 import org.infinispan.data.Person;
 import org.infinispan.data.PersonKey;
 import org.infinispan.distribution.DistributionManager;
 import org.infinispan.distribution.ch.ConsistentHash;
+import org.infinispan.distribution.ch.impl.ConsistentHashFactory;
+import org.infinispan.distribution.ch.impl.DefaultConsistentHash;
+import org.infinispan.distribution.ch.impl.DefaultConsistentHashFactory;
+import org.infinispan.distribution.ch.impl.HistoryHintedRendezvousConsistentHashFactory;
+import org.infinispan.distribution.ch.impl.SyncConsistentHashFactory;
 import org.infinispan.factories.ComponentRegistry;
 import org.infinispan.manager.EmbeddedCacheManager;
 import org.infinispan.notifications.Listener;
@@ -91,12 +98,20 @@ final class TestAgent implements Agent {
          // Very large delay since we want to let it take as long as it needs.
          builder.clustering().stateTransfer().timeout(1, TimeUnit.DAYS);
 
+         ConsistentHashFactory<DefaultConsistentHash> chFactory = resolveChFactory(configuration.getChFactory());
+         if (chFactory != null) {
+            builder.addModule(PrivateCacheConfigurationBuilder.class)
+                  .consistentHashFactory(chFactory);
+         }
+
          AggregateCompletionStage<Void> initialization = CompletionStages.aggregateCompletionStage();
          for (int i = 0; i < 1; i++) {
             final String name = CACHE_NAME + "-" + i;
             initialization.dependsOn(CompletableFuture.runAsync(() -> {
-               ecm.defineConfiguration(name, builder.build());
+               Configuration cfg = builder.build();
+               ecm.defineConfiguration(name, cfg);
                caches.add(ecm.getCache(name));
+               LOG.info("Created cache {} with configuration {}", name, cfg.toStringConfiguration(name));
             }));
          }
 
@@ -129,6 +144,15 @@ final class TestAgent implements Agent {
       for (Cache<PersonKey, Object> cache : caches) {
          showOccupancy(cache);
       }
+   }
+
+   private ConsistentHashFactory<DefaultConsistentHash> resolveChFactory(String chFactory) {
+      return switch (chFactory) {
+         case "default" -> DefaultConsistentHashFactory.getInstance();
+         case "sync" -> SyncConsistentHashFactory.getInstance();
+         case "history-hinted" -> HistoryHintedRendezvousConsistentHashFactory.getInstance();
+         default -> null;
+      };
    }
 
    private void showOccupancy(Cache<PersonKey, Object> cache) {
@@ -183,7 +207,7 @@ final class TestAgent implements Agent {
                   break;
 
                for (Cache<PersonKey, Object> cache : caches) {
-                  cache.put(new PersonKey(Integer.toString(key), "pseudonymas"), payload);
+                  cache.put(createKey(key), payload);
                }
                if (print > 0 && key > 0 && key % print == 0) {
                   synchronized (completion) {
@@ -216,12 +240,12 @@ final class TestAgent implements Agent {
 
    @Override
    public CompletionStage<Metric> warmup() {
-      return CompletableFuture.supplyAsync(() -> performLoad(configuration.getWarmupDuration()), executor);
+      return CompletableFuture.supplyAsync(() -> performLoad(0, configuration.getWarmupDuration()), executor);
    }
 
    @Override
-   public CompletionStage<Metric> execute() {
-      return CompletableFuture.supplyAsync(() -> performLoad(configuration.getTestDuration()), executor);
+   public CompletionStage<Metric> execute(int offset) {
+      return CompletableFuture.supplyAsync(() -> performLoad(offset, configuration.getTestDuration()), executor);
    }
 
    @Override
@@ -241,7 +265,11 @@ final class TestAgent implements Agent {
             : Person.create();
    }
 
-   private Metric performLoad(Duration duration) {
+   private static PersonKey createKey(int i) {
+      return new PersonKey(Integer.toString(i), "pseudonymas");
+   }
+
+   private Metric performLoad(int offset, Duration duration) {
       try {
          LOG.info("Performing load test for {}", duration);
          final CountDownLatch latch = new CountDownLatch(1);
@@ -249,7 +277,7 @@ final class TestAgent implements Agent {
          CompletableFuture<?>[] execution = new CompletableFuture[configuration.getNumThreads()];
          for (int i = 0; i < configuration.getNumThreads(); i++) {
             Object payload = createTestPayload();
-            invokers[i] = new Invoker(latch, payload, duration);
+            invokers[i] = new Invoker(latch, payload, duration, offset);
             execution[i] = CompletableFuture.runAsync(invokers[i], executor);
          }
 
@@ -259,7 +287,7 @@ final class TestAgent implements Agent {
          long interval = (long) tmp_interval;
          Instant start = Instant.now();
          StringBuilder progress = new StringBuilder("=");
-         while (duration.minus(Duration.between(start, Instant.now())).toMillis() >= 0) {
+         while (duration.minus(Duration.between(start, Instant.now())).toSeconds() - offset >= 0) {
             Util.sleep(interval);
             LOG.info("Completion: {}", progress);
             progress.append("=");
@@ -272,8 +300,8 @@ final class TestAgent implements Agent {
             LOG.error("Exception when waiting invokers to finish", t);
          }
 
-         long total = Duration.between(start, Instant.now()).toMillis();
-         LOG.info("Load test finished in {} ms", total);
+         long total = Duration.between(start, Instant.now()).toSeconds() - offset;
+         LOG.info("Load test finished in {}s", total);
 
          Metric result = null;
          for (Invoker invoker : invokers) {
@@ -332,15 +360,17 @@ final class TestAgent implements Agent {
       private final long[] writeHistogram;
       private final long[] readHistogram;
       private final Cache<PersonKey, Object> cache;
+      private final int offset;
 
       private volatile boolean running = true;
       private long reads;
       private long writes;
 
-      private Invoker(CountDownLatch latch, Object payload, Duration duration) {
+      private Invoker(CountDownLatch latch, Object payload, Duration duration, int offset) {
          this.latch = latch;
          this.payload = payload;
          this.duration = duration;
+         this.offset = offset;
          this.cache = caches.get(0);
 
          int space = Math.toIntExact(duration.toSeconds());
@@ -363,16 +393,16 @@ final class TestAgent implements Agent {
          }
 
          Instant testStart = Instant.now();
-         while (Duration.between(testStart, Instant.now()).getSeconds() < duration.toSeconds()) {
+         while (Duration.between(testStart, Instant.now()).getSeconds() < duration.toSeconds() - offset) {
             if (!running) break;
 
             int key = Math.toIntExact(Util.random(configuration.getKeyspace()));
             boolean isRead = Util.tossWeightedCoin(configuration.getReadPercentage());
-            int index = (int) Duration.between(testStart, Instant.now()).toSeconds();
+            int index = (int) Duration.between(testStart, Instant.now()).toSeconds() + offset;
 
             try {
                if (isRead) {
-                  Objects.requireNonNull(cache.get(key));
+                  Objects.requireNonNull(cache.get(createKey(key)));
                   if (index < readHistogram.length)
                      readHistogram[index] += 1;
                   reads++;

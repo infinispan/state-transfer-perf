@@ -76,6 +76,9 @@ ORDER BY
         @Option(names = "--embedded", description = "Utilize an embedded Infinispan", defaultValue = "false")
         private boolean embedded;
 
+        @Option(names = "--name", description = "Name of the cache to utilize", defaultValue = "reproducer-cache")
+        private String cacheName;
+
         @Override
         public void run() {
            try {
@@ -87,7 +90,7 @@ ORDER BY
         }
 
         private void throwingRun() throws Throwable {
-            InfinispanHolder holder = InfinispanHolder.create(embedded);
+            InfinispanHolder holder = InfinispanHolder.create(embedded, cacheName);
 
             holder.start();
 

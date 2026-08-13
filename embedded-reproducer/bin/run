@@ -62,4 +62,4 @@ FLAGS="$JAVA_OPTS -Xmx8g -Dorg.infinispan.threads.virtual=true"
 # Note: $DEBUG is commented out in your original script, but included for completeness.
 
 # Run the Java application, only including $AGENT_PATH if it was set
-java $AGENT_PATH -cp "$CP" $LOG $DEBUG $FLAGS org.infinispan.Main "${JAVA_ARGS[@]}"
+exec java $AGENT_PATH -cp "$CP" $LOG $DEBUG $FLAGS -Dnode.dir="target/$$" org.infinispan.Main "${JAVA_ARGS[@]}"

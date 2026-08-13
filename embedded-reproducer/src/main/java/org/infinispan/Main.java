@@ -5,6 +5,7 @@ import java.util.concurrent.Callable;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+
 import picocli.CommandLine;
 import picocli.CommandLine.ArgGroup;
 import picocli.CommandLine.Command;
@@ -126,6 +127,9 @@ public class Main {
             @Option(names = "--blob", description = "Transforms and uses the entries as raw byte arrays. (${DEFAULT-VALUE})", defaultValue = "0")
             protected int blob;
 
+            @Option(names = "--ch-factory", description = "Consistent hash factory: default, sync, history-hinted. (${DEFAULT-VALUE)", defaultValue = "sync")
+            protected String chFactory;
+
             public String getConfiguration() {
                 return configuration;
             }
@@ -166,6 +170,10 @@ public class Main {
                 return readPercentage;
             }
 
+            public String getChFactory() {
+                return chFactory;
+            }
+
             @Override
             public String toString() {
                 return "AgentSection{" +
@@ -175,6 +183,7 @@ public class Main {
                         ", warmupDuration=" + warmupDuration +
                         ", testDuration=" + testDuration +
                         ", readPercentage=" + readPercentage +
+                        ", chFactory=" + chFactory +
                         '}';
             }
         }

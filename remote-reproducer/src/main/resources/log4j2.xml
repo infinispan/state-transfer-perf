@@ -7,7 +7,7 @@
         </Console>
     </appenders>
     <loggers>
-        <root level="warn">
+        <root level="info">
             <appender-ref ref="STDOUT" level="trace"/>
         </root>
         <logger name="org.jgroups" level="warn"/>

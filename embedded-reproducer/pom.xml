@@ -6,9 +6,9 @@
         <artifactId>scaler</artifactId>
         <version>1.0-SNAPSHOT</version>
     </parent>
-    <artifactId>remote-embedded</artifactId>
+    <artifactId>embedded-reproducer</artifactId>
     <name>Archetype - report-embedded</name>
-    <url>http://maven.apache.org</url>
+    <url>https://maven.apache.org</url>
 
     <build>
         <plugins>

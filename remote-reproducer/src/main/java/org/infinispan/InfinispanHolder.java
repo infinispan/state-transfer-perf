@@ -5,6 +5,8 @@ import static org.infinispan.commons.internal.InternalCacheNames.PROTOBUF_METADA
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Path;
+import java.util.Map;
+import java.util.stream.Stream;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -18,19 +20,17 @@ import org.infinispan.commons.dataconversion.MediaType;
 import org.infinispan.commons.util.FileLookupFactory;
 import org.infinispan.configuration.cache.CacheMode;
 import org.infinispan.configuration.cache.ConfigurationBuilder;
-import org.infinispan.configuration.cache.IndexStorage;
 import org.infinispan.configuration.global.GlobalConfigurationBuilder;
 import org.infinispan.configuration.parsing.ConfigurationBuilderHolder;
 import org.infinispan.configuration.parsing.ParserRegistry;
-import org.infinispan.eviction.EvictionStrategy;
 import org.infinispan.manager.DefaultCacheManager;
 import org.infinispan.manager.EmbeddedCacheManager;
 import org.infinispan.protostream.GeneratedSchema;
+import org.infinispan.transaction.TransactionMode;
 
 public interface InfinispanHolder {
 
    Logger LOG = LogManager.getLogger(InfinispanHolder.class);
-   String CACHE_NAME = "reproducer-cache";
 
    void start();
 
@@ -42,22 +42,24 @@ public interface InfinispanHolder {
 
    void stop();
 
-   static InfinispanHolder create(boolean embedded) throws IOException {
+   static InfinispanHolder create(boolean embedded, String name) throws IOException {
       if (embedded)
-         return Embedded.create();
+         return Embedded.create(name);
 
-      return Remote.create();
+      return Remote.create(name);
    }
 
    final class Embedded implements InfinispanHolder {
       private final EmbeddedCacheManager ecm;
+      private final String name;
       private Cache<String, Object> cache;
 
-      private Embedded(EmbeddedCacheManager ecm) {
+      private Embedded(EmbeddedCacheManager ecm, String name) {
          this.ecm = ecm;
+         this.name = name;
       }
 
-      private static InfinispanHolder create() throws IOException {
+      private static InfinispanHolder create(String name) throws IOException {
          long pid = ProcessHandle.current().pid();
          ConfigurationBuilderHolder holder = parseConfiguration("configuration/dist-sync.xml");
          GlobalConfigurationBuilder builder = holder.getGlobalConfigurationBuilder();
@@ -68,7 +70,7 @@ public interface InfinispanHolder {
                .domain("org.infinispan");
 
          EmbeddedCacheManager ecm = new DefaultCacheManager(holder, true);
-         return new Embedded(ecm);
+         return new Embedded(ecm, name);
       }
 
       private static ConfigurationBuilderHolder parseConfiguration(String config) throws IOException {
@@ -80,22 +82,28 @@ public interface InfinispanHolder {
       public void start() {
          try {
             ConfigurationBuilder cb = new ConfigurationBuilder();
-            cb.indexing().enabled(true)
-                  .storage(IndexStorage.FILESYSTEM)
-                  .addIndexedEntities(CacheValue.class);
-
-            cb.persistence().addSoftIndexFileStore();
+            cb.clustering().cacheMode(CacheMode.LOCAL);
+            cb.transaction().transactionMode(TransactionMode.NON_TRANSACTIONAL);
+            cb.persistence().addSoftIndexFileStore().purgeOnStartup(true);
+            cb.persistence().passivation(true);
             cb.encoding().mediaType(MediaType.APPLICATION_PROTOSTREAM);
-            cb.statistics().enabled(true);
 
-            cb.memory()
-                  .maxCount(25000000)
-                  .whenFull(EvictionStrategy.REMOVE);
-
-            cb.clustering().cacheMode(CacheMode.DIST_SYNC);
-
-            ecm.defineConfiguration(CACHE_NAME, cb.build());
-            cache = ecm.getCache(CACHE_NAME);
+//            cb.indexing().enabled(true)
+//                  .storage(IndexStorage.FILESYSTEM)
+//                  .addIndexedEntities(CacheValue.class);
+//
+//            cb.persistence().addSoftIndexFileStore();
+//            cb.encoding().mediaType(MediaType.APPLICATION_PROTOSTREAM);
+//            cb.statistics().enabled(true);
+//
+//            cb.memory()
+//                  .maxCount(25000000)
+//                  .whenFull(EvictionStrategy.REMOVE);
+//
+//            cb.clustering().cacheMode(CacheMode.DIST_SYNC);
+//
+            ecm.defineConfiguration(name, cb.build());
+            cache = ecm.getCache(name);
          } catch (Exception e) {
             LOG.error("Failed creating cache", e);
             throw new RuntimeException("Failed created cache", e);
@@ -107,7 +115,10 @@ public interface InfinispanHolder {
       }
 
       public int size() {
-         return cache.size();
+//         return cache.size();
+         try (Stream<Map.Entry<String, Object>> entries = cache.entrySet().stream()) {
+            return (int) entries.filter(ignore -> true).count();
+         }
       }
 
       public Query<?> query(String query) {
@@ -153,13 +164,15 @@ public interface InfinispanHolder {
 //               - "reproducer.CacheValue"
 //               - "reproducer.SFTTRS"
       private final RemoteCacheManager rcm;
+      private final String name;
       private RemoteCache<String, Object> cache;
 
-      public Remote(RemoteCacheManager rcm) {
+      public Remote(RemoteCacheManager rcm, String name) {
          this.rcm = rcm;
+         this.name = name;
       }
 
-      private static InfinispanHolder create() {
+      private static InfinispanHolder create(String name) {
          org.infinispan.client.hotrod.configuration.ConfigurationBuilder builder = new org.infinispan.client.hotrod.configuration.ConfigurationBuilder();
          builder.addServer()
                .host("127.0.0.1")
@@ -175,13 +188,13 @@ public interface InfinispanHolder {
 
          builder.clientIntelligence(ClientIntelligence.BASIC);
 
-         builder.remoteCache(CACHE_NAME)
-               .configuration(CACHE_CONFIGURATION_YAML.replace("<CACHE_NAME>", CACHE_NAME));
+         builder.remoteCache(name)
+               .configuration(CACHE_CONFIGURATION_YAML.replace("<CACHE_NAME>", name));
 
          builder.socketTimeout(300_000);
 
          RemoteCacheManager rcm = new RemoteCacheManager(builder.build());
-         return new Remote(rcm);
+         return new Remote(rcm, name);
       }
 
       @Override
@@ -193,7 +206,7 @@ public interface InfinispanHolder {
             tryOldSchemaUpload();
          }
 
-         cache = rcm.getCache(CACHE_NAME);
+         cache = rcm.getCache(name);
       }
 
       private void tryOldSchemaUpload() {

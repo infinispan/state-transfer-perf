@@ -10,7 +10,7 @@
     <packaging>pom</packaging>
     <modules>
         <module>remote-reproducer</module>
-        <module>remote-embedded</module>
+        <module>embedded-reproducer</module>
     </modules>
 
     <properties>
@@ -18,8 +18,8 @@
         <maven.compiler.target>21</maven.compiler.target>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
 
-        <version.jgroups>5.5.1.Final</version.jgroups>
-        <version.infinispan>16.0.2</version.infinispan>
+        <version.jgroups>5.5.3.Final</version.jgroups>
+        <version.infinispan>16.3.0-SNAPSHOT</version.infinispan>
         <version.protostream>6.0.0</version.protostream>
         <version.picocli>4.7.7</version.picocli>
         <version.hdrhistogram>2.2.2</version.hdrhistogram>
@@ -54,18 +54,6 @@
         <dependency>
             <groupId>org.infinispan</groupId>
             <artifactId>infinispan-query</artifactId>
-        </dependency>
-
-        <dependency>
-            <groupId>org.infinispan.protostream</groupId>
-            <artifactId>protostream-types</artifactId>
-            <version>${version.protostream}</version>
-        </dependency>
-
-        <dependency>
-            <groupId>org.infinispan.protostream</groupId>
-            <artifactId>protostream</artifactId>
-            <version>${version.protostream}</version>
         </dependency>
 
         <dependency>

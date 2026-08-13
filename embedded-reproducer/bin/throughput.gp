@@ -1,15 +1,13 @@
 # Generic Gnuplot script to plot node throughput as a multi-line graph
-# --------------------------------------------------------------------
-# This script automatically detects the number of columns and plots each
-# data series as a separate line.
+# with optional transfer window shading.
 #
-# Usage: gnuplot -c plot_script.gp "input.csv" ["output.png"]
+# Usage: gnuplot -c throughput.gp "input.csv" ["output.png"]
 
 # --- Argument Handling ---
 # Check for the input file argument.
 if (!exists("ARG1")) {
     print "Error: No data file specified."
-    print "Usage: gnuplot -c plot_script.gp \"<input.csv>\" \"[<output.png>]\""
+    print "Usage: gnuplot -c throughput.gp \"<input.csv>\" \"[<output.png>]\""
     exit
 }
 datafile = ARG1
@@ -34,22 +32,31 @@ set ylabel "Throughput (Operations/sec)"
 set grid
 set key outside top center horizontal
 set datafile separator ","
-# --- NEW: Use a color swatch (box) in the legend instead of a line sample ---
+set datafile columnheaders
 set key box
 
-# --- Dynamic Plot Command Generation ---
-# Use 'stats' to get the number of columns in the data file.
-stats datafile every ::1 nooutput
+# Column 1 = Time, column 2 = phase (skip), columns 3+ = node data.
+stats datafile nooutput
 num_cols = STATS_columns
 
-# Start the plot command.
-# The 'title columnhead(2)' uses the header from the CSV for the legend.
-plot_cmd = "plot datafile using 1:2 with lines title columnhead(2)"
+# Safely detect the transfer window using a helper function
+transfer_start = -1
+transfer_end = -1
+track_transfer(t, phase) = (phase eq "transfer" ? \
+    (transfer_start < 0 ? transfer_start = t : 0, transfer_end = t, 1) : 0)
 
-# Loop from the third column to the last, adding a new line for each.
-do for [i=3:num_cols] {
-    # Append the next plot command, separated by a comma.
-    # Each 'using 1:i' plots an independent line for that column.
+stats datafile using (track_transfer($1, strcol(2))) nooutput
+
+if (transfer_start >= 0) {
+    set object 1 rectangle from transfer_start, graph 0 to transfer_end, graph 1 \
+        fillcolor rgb "#FFE0E0" fillstyle solid 0.4 noborder behind
+    set label 1 "state transfer" at (transfer_start + transfer_end) / 2.0, graph 0.97 \
+        center font ",9" tc rgb "#CC0000"
+}
+
+plot_cmd = "plot datafile using 1:3 with lines title columnhead(3)"
+
+do for [i=4:num_cols] {
     plot_cmd = plot_cmd . ", '' using 1:" . i . " with lines title columnhead(" . i . ")"
 }
 

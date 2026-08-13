@@ -16,7 +16,7 @@ public interface Agent {
 
     CompletionStage<Metric> warmup();
 
-    CompletionStage<Metric> execute();
+    CompletionStage<Metric> execute(int offset);
 
     Main.Scaler.AgentSection configuration();
 
