@@ -1,0 +1,25 @@
+---
+# Names the AWS resources for this deployment (security group, key pair,
+# instance Name tag). Derived from the invoking user so parallel users do
+# not clash.
+cluster_identifier: "{{ lookup('env', 'USER') }}"
+cluster_name: "st_perf_{{ cluster_identifier }}"
+
+# SSH ingress is locked to the control host's public IP (see create-resources.yml).
+cidr_ip: "{{ control_host_ip.stdout }}/32"
+
+# One EC2 instance per Infinispan node. The first instance becomes the
+# coordinator (started with --first); the remainder are plain cluster nodes.
+test_cluster_size: 4
+test_instance_type: t4g.micro
+test_ami_name: al2023-ami-20*-kernel-6.1-arm64
+test_user: ec2-user
+test_volume_name: /dev/xvda
+test_volume_size: 8
+
+# A cluster placement group minimises inter-node network variance. Burstable
+# families (t3/t4g) do NOT support cluster placement groups, so this is
+# disabled by default; set it (e.g. "st_perf_pg") for c7g/metal runs.
+placement_group_name: ""
+
+no_log_sensitive: true

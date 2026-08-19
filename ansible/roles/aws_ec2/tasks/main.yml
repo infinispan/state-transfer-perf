@@ -1,0 +1,8 @@
+---
+- name: Create AWS resources
+  ansible.builtin.include_tasks: create-resources.yml
+  when: operation == "create"
+
+- name: Delete AWS resources
+  ansible.builtin.include_tasks: delete-resources.yml
+  when: operation == "delete"

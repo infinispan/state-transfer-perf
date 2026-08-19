@@ -1,0 +1,53 @@
+---
+# Orchestrates a single benchmark run: start -> wait for the coordinator to
+# finish -> stop monitors -> download results.
+#
+#   ansible-playbook -i st_perf_${USER}_sa-east-1_inventory.yaml run.yml \
+#     -e ch_factory=history-hinted -e initial_size=3 -e scale_size=4 -e persistence=true -e indexing=true
+- name: Generate run timestamp
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Set run timestamp
+      ansible.builtin.set_fact:
+        run_date: "{{ now(fmt='%Y%m%d') }}"
+        run_time: "{{ now(fmt='%H%M') }}"
+
+- name: Start nodes and monitoring
+  ansible.builtin.import_playbook: start.yml
+
+- name: Wait for the coordinator to finish the run
+  hosts: coordinator
+  gather_facts: false
+  vars:
+    remote_folder: "/home/{{ ansible_user }}/embedded-reproducer"
+    run_timeout_seconds: 360
+  tasks:
+    - name: Read coordinator PID
+      ansible.builtin.slurp:
+        src: "{{ remote_folder }}/node.pid"
+      register: coord_pid
+
+    - name: Wait for coordinator process to exit
+      ansible.builtin.shell: |
+        pid={{ coord_pid.content | b64decode | trim }}
+        deadline=$(( $(date +%s) + {{ run_timeout_seconds }} ))
+        while kill -0 "$pid" 2>/dev/null; do
+          if [ "$(date +%s)" -ge "$deadline" ]; then
+            echo "timeout waiting for coordinator ($pid)"; exit 1
+          fi
+          sleep 10
+        done
+      args:
+        executable: /bin/bash
+      async: "{{ run_timeout_seconds + 120 }}"
+      poll: 30
+
+- name: Stop nodes and monitoring
+  ansible.builtin.import_playbook: stop.yml
+
+- name: Download results
+  ansible.builtin.import_playbook: download.yml
+  vars:
+    data_subdir: "{{ hostvars['localhost']['run_date'] }}/{{ hostvars['localhost']['run_time'] }}"

@@ -1,0 +1,196 @@
+---
+# Starts the embedded-reproducer and attaches the monitors, in two phases so the
+# --first node is guaranteed to be the JGroups control coordinator (member index 1).
+#
+# ControlHandler.scale() selects who joins/stays out purely by view position
+# (indexOf(local) + 1). If every node connected concurrently, a plain node could
+# win coordinatorship - or a subgroup could form first and then merge with --first,
+# letting JGroups reorder the view - and --first could land at an index greater than
+# initialSize. It would then take the scale-down branch and leave the very cluster it
+# is meant to drive. So we start the coordinator alone, wait until it has formed its
+# singleton control view, then start the remaining nodes so they discover and append
+# to it via TCPPING.
+#
+# The launch + monitoring tasks are shared between the coordinator and the nodes plays
+# through the &launch_tasks anchor; scenario knobs through the &scenario_vars anchor.
+- name: Start the coordinator (--first) and monitoring
+  hosts: coordinator
+  gather_facts: false
+  vars: &scenario_vars
+    remote_folder: "/home/{{ ansible_user }}/embedded-reproducer"
+    results_dir: "/home/{{ ansible_user }}/results"
+    sdkman_folder: "/home/{{ ansible_user }}/.sdkman"
+    asprof_lib: "/home/{{ ansible_user }}/async-profiler/lib/libasyncProfiler.so"
+
+    # Cluster / scenario knobs (coordinator only). cluster_size defaults to the
+    # number of provisioned instances (the final cluster size).
+    cluster_size: "{{ groups['instances'] | length }}"
+    initial_size: "{{ (groups['instances'] | length) - 1 }}"
+    scale_size: "{{ groups['instances'] | length }}"
+    ch_factory: sync           # default | sync | history-hinted
+    num_keys: 100000
+    read_ratio: 0.8
+    warmup: PT1M
+    duration: PT2M
+    persistence: false
+    indexing: false
+    humongous: false
+    blob: 0
+    enable_profiling: false
+
+    # JVM / pinning. t4g.micro has 2 vCPUs and ~1 GiB RAM.
+    jvm_heap: 512m
+    taskset_cores: "0-1"
+    extra_java_opts: ""
+    pidstat_interval: 1
+
+    # How long to wait for the coordinator control channel to form before nodes start.
+    coordinator_wait_seconds: 60
+
+  tasks: &launch_tasks
+    - name: Clean previous run state
+      ansible.builtin.file:
+        path: "{{ remote_folder }}/{{ item }}"
+        state: absent
+      loop:
+        - node.out
+        - node.pid
+        - pidstat.log
+        - pidstat.pid
+        - mpstat.log
+        - mpstat.pid
+        - perf-stat.txt
+        - perf-stat-err.log
+        - perf.pid
+
+    - name: Ensure results directory exists
+      ansible.builtin.file:
+        path: "{{ results_dir }}"
+        state: directory
+
+    - name: Compose JAVA_OPTS
+      ansible.builtin.set_fact:
+        node_java_opts: >-
+          -Xmx{{ jvm_heap }}
+          -Dbenchmark.jgroups.stack=configuration/cloud/jgroups-tcp.xml
+          {{ extra_java_opts }}
+
+    # Cache/agent config goes to EVERY node: each joining node builds its own cache
+    # from its own args in ControlHandler.scale(), so the consistent-hash factory,
+    # persistence, indexing, etc. must match across the cluster. Only the
+    # orchestration flags (--first, -is, -ss, --enable-load, -o) are coordinator-only.
+    # Built in a single, non-self-referential set_fact so the list can never be
+    # partially rewritten.
+    - name: Compose run arguments
+      ansible.builtin.set_fact:
+        run_arg_list: >-
+          {{
+            ['-cc configuration/cloud/control.xml',
+             '-cs ' ~ cluster_size,
+             '--num-keys ' ~ num_keys,
+             '--ch-factory ' ~ ch_factory,
+             '--read-ratio ' ~ read_ratio,
+             '--warmup ' ~ warmup,
+             '--duration ' ~ duration]
+            + (['--persistence'] if persistence | bool else [])
+            + (['--indexing'] if indexing | bool else [])
+            + (['--humongous'] if humongous | bool else [])
+            + (['--blob ' ~ blob] if blob | int > 0 else [])
+            + (['--profiling ' ~ asprof_lib] if enable_profiling | bool else [])
+            + (['--first',
+                '-is ' ~ initial_size,
+                '-ss ' ~ scale_size,
+                '--enable-load',
+                '-o ' ~ results_dir]
+               if inventory_hostname in groups['coordinator'] else [])
+          }}
+
+    - name: Show composed run arguments
+      ansible.builtin.debug:
+        var: run_arg_list
+
+    - name: Launch reproducer node
+      ansible.builtin.shell: |
+        cd {{ remote_folder }}
+        nohup taskset -c {{ taskset_cores }} ./bin/run {{ run_arg_list | join(' ') }} \
+          > {{ remote_folder }}/node.out 2>&1 &
+        echo $!
+      args:
+        executable: /bin/bash
+      environment:
+        JAVA_OPTS: "{{ node_java_opts }}"
+        PATH: "/usr/local/bin:/usr/bin:/bin:{{ sdkman_folder }}/candidates/java/current/bin"
+      register: node_start
+
+    - name: Record node PID
+      ansible.builtin.copy:
+        content: "{{ node_start.stdout_lines[0] }}"
+        dest: "{{ remote_folder }}/node.pid"
+
+    - name: Start pidstat monitoring
+      ansible.builtin.shell: |
+        nohup pidstat -p {{ node_start.stdout_lines[0] }} -u -w -t -r {{ pidstat_interval }} \
+          > {{ remote_folder }}/pidstat.log 2>&1 &
+        echo $!
+      args:
+        executable: /bin/bash
+      register: pidstat_start
+
+    - name: Record pidstat PID
+      ansible.builtin.copy:
+        content: "{{ pidstat_start.stdout_lines[0] }}"
+        dest: "{{ remote_folder }}/pidstat.pid"
+
+    - name: Start mpstat monitoring
+      ansible.builtin.shell: |
+        nohup mpstat -P ALL {{ pidstat_interval }} \
+          > {{ remote_folder }}/mpstat.log 2>&1 &
+        echo $!
+      args:
+        executable: /bin/bash
+      register: mpstat_start
+
+    - name: Record mpstat PID
+      ansible.builtin.copy:
+        content: "{{ mpstat_start.stdout_lines[0] }}"
+        dest: "{{ remote_folder }}/mpstat.pid"
+
+    - name: Check perf availability
+      ansible.builtin.command: perf --version
+      register: perf_check
+      failed_when: false
+      changed_when: false
+
+    - name: Start perf stat monitoring
+      ansible.builtin.shell: |
+        nohup perf stat -p {{ node_start.stdout_lines[0] }} \
+          -o {{ remote_folder }}/perf-stat.txt \
+          > {{ remote_folder }}/perf-stat-err.log 2>&1 &
+        echo $!
+      args:
+        executable: /bin/bash
+      register: perf_start
+      when: perf_check.rc == 0
+
+    - name: Record perf PID
+      ansible.builtin.copy:
+        content: "{{ perf_start.stdout_lines[0] }}"
+        dest: "{{ remote_folder }}/perf.pid"
+      when: perf_check.rc == 0
+
+- name: Wait for the coordinator control channel to form
+  hosts: coordinator
+  gather_facts: false
+  vars: *scenario_vars
+  tasks:
+    - name: Wait until the coordinator has connected its control channel
+      ansible.builtin.wait_for:
+        path: "{{ remote_folder }}/node.out"
+        search_regex: "Received view:"
+        timeout: "{{ coordinator_wait_seconds }}"
+
+- name: Start the remaining nodes and monitoring
+  hosts: nodes
+  gather_facts: false
+  vars: *scenario_vars
+  tasks: *launch_tasks

@@ -2,7 +2,7 @@
 <infinispan xmlns="urn:infinispan:config:16.0">
 
     <jgroups>
-        <stack-file name="jgroupsStack" path="configuration/local/jgroups-tcp.xml"/>
+        <stack-file name="jgroupsStack" path="${benchmark.jgroups.stack:configuration/local/jgroups-tcp.xml}"/>
     </jgroups>
 
     <cache-container name="default">

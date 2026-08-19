@@ -1,0 +1,159 @@
+---
+# Installs dependencies (only with -e setup=true) and uploads the built
+# embedded-reproducer artifacts to every node.
+#
+# Build locally first, then deploy:
+#   (cd .. && mvn -pl embedded-reproducer -am clean install)
+#   ansible-playbook -i st_perf_${USER}_sa-east-1_inventory.yaml deploy.yml -e setup=true   # first time
+#   ansible-playbook -i st_perf_${USER}_sa-east-1_inventory.yaml deploy.yml                 # upload only
+- name: Install dependencies and deploy the reproducer
+  hosts: instances
+  gather_facts: true
+  vars:
+    setup: false
+    sdkman_folder: "/home/{{ ansible_user }}/.sdkman"
+    jdk_version: "25.0.1-open"
+    asprof_version: "4.4"
+    asprof_install_dir: "/home/{{ ansible_user }}/async-profiler"
+    reproducer_src: "{{ playbook_dir }}/../embedded-reproducer"
+    remote_folder: "/home/{{ ansible_user }}/embedded-reproducer"
+
+  tasks:
+    # --- Dependency installation (setup only) ---
+    - name: Install system packages
+      ansible.builtin.package:
+        name: "{{ item }}"
+        state: present
+      become: true
+      loop:
+        - unzip
+        - zip
+        - rsync
+        - sysstat
+        - gnuplot
+        - "{{ 'linux-tools-' ~ ansible_kernel if ansible_os_family == 'Debian' else 'perf' }}"
+        - "{{ 'xz-utils' if ansible_os_family == 'Debian' else 'xz' }}"
+      when: setup | bool
+
+    - name: Allow unprivileged perf events
+      ansible.posix.sysctl:
+        name: kernel.perf_event_paranoid
+        value: "-1"
+        sysctl_set: true
+      become: true
+      when: setup | bool
+
+    - name: Install SDKMAN
+      ansible.builtin.shell: "curl -s 'https://get.sdkman.io' | bash"
+      args:
+        creates: "{{ sdkman_folder }}/etc/config"
+      when: setup | bool
+
+    - name: Configure SDKMAN auto-answer
+      ansible.builtin.replace:
+        path: "{{ sdkman_folder }}/etc/config"
+        regexp: "sdkman_auto_answer=false"
+        replace: "sdkman_auto_answer=true"
+      when: setup | bool
+
+    - name: Install JDK {{ jdk_version }}
+      ansible.builtin.shell: |
+        source {{ sdkman_folder }}/bin/sdkman-init.sh
+        sdk install java {{ jdk_version }}
+      args:
+        executable: /bin/bash
+        creates: "{{ sdkman_folder }}/candidates/java/{{ jdk_version }}"
+      register: jdk_install
+      until: jdk_install.rc == 0
+      retries: 5
+      delay: 10
+      when: setup | bool
+
+    - name: Symlink java to PATH
+      ansible.builtin.file:
+        src: "{{ sdkman_folder }}/candidates/java/current/bin/java"
+        dest: /usr/local/bin/java
+        state: link
+      become: true
+      when: setup | bool
+
+    - name: Install async-profiler
+      when: setup | bool
+      block:
+        - name: Resolve async-profiler architecture
+          ansible.builtin.set_fact:
+            asprof_arch: "{{ 'arm64' if ansible_facts.architecture == 'aarch64' else 'x64' }}"
+
+        - name: Create async-profiler directory
+          ansible.builtin.file:
+            path: "{{ asprof_install_dir }}"
+            state: directory
+
+        - name: Download async-profiler {{ asprof_version }}
+          ansible.builtin.get_url:
+            url: "https://github.com/async-profiler/async-profiler/releases/download/v{{ asprof_version }}/async-profiler-{{ asprof_version }}-linux-{{ asprof_arch }}.tar.gz"
+            dest: "/home/{{ ansible_user }}/async-profiler.tar.gz"
+
+        - name: Extract async-profiler
+          ansible.builtin.unarchive:
+            src: "/home/{{ ansible_user }}/async-profiler.tar.gz"
+            dest: "{{ asprof_install_dir }}"
+            remote_src: true
+            extra_opts: [--strip-components=1]
+
+        - name: Symlink asprof to PATH
+          ansible.builtin.file:
+            src: "{{ asprof_install_dir }}/bin/asprof"
+            dest: /usr/local/bin/asprof
+            state: link
+          become: true
+
+    # --- Artifact upload (always) ---
+    - name: Ensure remote reproducer directory exists
+      ansible.builtin.file:
+        path: "{{ remote_folder }}"
+        state: directory
+
+    # The previous artifacts must be removed before uploading, otherwise a
+    # rebuilt jar/classes may not be picked up on the next run.
+    - name: Remove previously uploaded artifacts
+      ansible.builtin.file:
+        path: "{{ remote_folder }}/{{ item }}"
+        state: absent
+      loop:
+        - target
+        - bin
+
+    - name: Upload reproducer target
+      ansible.posix.synchronize:
+        src: "{{ reproducer_src }}/target"
+        dest: "{{ remote_folder }}/"
+        delete: true
+        rsync_opts:
+          - "--exclude=*.jfr"
+          - "--exclude=*-sources.jar"
+
+    - name: Upload reproducer bin
+      ansible.posix.synchronize:
+        src: "{{ reproducer_src }}/bin"
+        dest: "{{ remote_folder }}/"
+        delete: true
+
+    - name: Make run script executable
+      ansible.builtin.file:
+        path: "{{ remote_folder }}/bin/run"
+        mode: "0755"
+
+    # Cluster membership is fixed at provision time, so the TCPPING discovery
+    # file is generated alongside the artifacts rather than at run time.
+    - name: Build cluster hosts list
+      ansible.builtin.set_fact:
+        cluster_hosts: "{{ groups['instances'] | map('extract', hostvars, 'private_ip') | list }}"
+
+    - name: Write hosts.txt for TCPPING discovery
+      ansible.builtin.copy:
+        dest: "{{ remote_folder }}/hosts.txt"
+        content: |
+          {% for ip in cluster_hosts %}
+          {{ ip }}
+          {% endfor %}

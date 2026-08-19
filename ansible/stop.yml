@@ -1,0 +1,62 @@
+---
+# Stops the monitors and, defensively, the JVM. The reproducer normally
+# terminates itself when the coordinator broadcasts SHUTDOWN, so pidstat and
+# perf (attached with -p) usually exit on their own; mpstat is system-wide and
+# must be killed. perf is signalled with SIGINT so it flushes its counters.
+- name: Stop reproducer nodes and monitoring
+  hosts: instances
+  gather_facts: false
+  vars:
+    remote_folder: "/home/{{ ansible_user }}/embedded-reproducer"
+  tasks:
+    - name: Read perf PID
+      ansible.builtin.slurp:
+        src: "{{ remote_folder }}/perf.pid"
+      register: perf_pid
+      failed_when: false
+
+    - name: Stop perf stat (SIGINT to flush counters)
+      ansible.builtin.command: "kill -INT {{ perf_pid.content | b64decode | trim }}"
+      when: perf_pid.content is defined
+      failed_when: false
+      changed_when: false
+
+    - name: Allow perf to flush its output
+      ansible.builtin.pause:
+        seconds: 3
+
+    - name: Read mpstat PID
+      ansible.builtin.slurp:
+        src: "{{ remote_folder }}/mpstat.pid"
+      register: mpstat_pid
+      failed_when: false
+
+    - name: Stop mpstat
+      ansible.builtin.command: "kill {{ mpstat_pid.content | b64decode | trim }}"
+      when: mpstat_pid.content is defined
+      failed_when: false
+      changed_when: false
+
+    - name: Read pidstat PID
+      ansible.builtin.slurp:
+        src: "{{ remote_folder }}/pidstat.pid"
+      register: pidstat_pid
+      failed_when: false
+
+    - name: Stop pidstat
+      ansible.builtin.command: "kill {{ pidstat_pid.content | b64decode | trim }}"
+      when: pidstat_pid.content is defined
+      failed_when: false
+      changed_when: false
+
+    - name: Read node PID
+      ansible.builtin.slurp:
+        src: "{{ remote_folder }}/node.pid"
+      register: node_pid
+      failed_when: false
+
+    - name: Stop reproducer JVM (usually already exited)
+      ansible.builtin.command: "kill {{ node_pid.content | b64decode | trim }}"
+      when: node_pid.content is defined
+      failed_when: false
+      changed_when: false

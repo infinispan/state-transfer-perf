@@ -1,0 +1,120 @@
+---
+# Fetches results into data/<YYYYMMDD>/<HHMM>/<node-dns>/ (data_subdir is
+# supplied by run.yml). Monitoring/logs come from every node; the benchmark
+# CSVs come from the coordinator only.
+- name: Download per-node monitoring and logs
+  hosts: instances
+  gather_facts: false
+  vars:
+    remote_folder: "/home/{{ ansible_user }}/embedded-reproducer"
+    local_data: "{{ playbook_dir }}/data"
+    data_subdir: ""
+  tasks:
+    - name: Resolve per-node download path
+      ansible.builtin.set_fact:
+        dl_node: "{{ (local_data ~ '/' ~ data_subdir ~ '/' ~ inventory_hostname) if data_subdir | length > 0 else (local_data ~ '/' ~ inventory_hostname) }}"
+
+    - name: Create per-node data directory
+      ansible.builtin.file:
+        path: "{{ dl_node }}"
+        state: directory
+      delegate_to: localhost
+
+    - name: Download monitoring logs
+      ansible.builtin.fetch:
+        src: "{{ remote_folder }}/{{ item }}"
+        dest: "{{ dl_node }}/"
+        flat: true
+      loop:
+        - pidstat.log
+        - mpstat.log
+        - perf-stat.txt
+        - node.out
+      ignore_errors: true
+
+    - name: Find server logs
+      ansible.builtin.find:
+        paths: "{{ remote_folder }}/target"
+        patterns: "server.log"
+        recurse: true
+      register: server_logs
+
+    - name: Download server logs
+      ansible.builtin.fetch:
+        src: "{{ item.path }}"
+        dest: "{{ dl_node }}/{{ item.path | regex_replace('^.*/target/', '') }}"
+        flat: true
+      loop: "{{ server_logs.files }}"
+      ignore_errors: true
+
+    - name: Find JFR recordings
+      ansible.builtin.find:
+        paths: "{{ remote_folder }}/target"
+        patterns: "*.jfr"
+        recurse: true
+      register: jfr_files
+
+    - name: Download JFR recordings
+      ansible.builtin.fetch:
+        src: "{{ item.path }}"
+        dest: "{{ dl_node }}/"
+        flat: true
+      loop: "{{ jfr_files.files }}"
+      ignore_errors: true
+
+- name: Download coordinator benchmark CSVs
+  hosts: coordinator
+  gather_facts: false
+  vars:
+    remote_folder: "/home/{{ ansible_user }}/embedded-reproducer"
+    results_dir: "/home/{{ ansible_user }}/results"
+    local_data: "{{ playbook_dir }}/data"
+    data_subdir: ""
+  tasks:
+    - name: Resolve coordinator download path
+      ansible.builtin.set_fact:
+        dl_node: "{{ (local_data ~ '/' ~ data_subdir ~ '/' ~ inventory_hostname) if data_subdir | length > 0 else (local_data ~ '/' ~ inventory_hostname) }}"
+
+    - name: Create coordinator data directory
+      ansible.builtin.file:
+        path: "{{ dl_node }}"
+        state: directory
+      delegate_to: localhost
+
+    - name: Check the benchmark CSVs were produced
+      ansible.builtin.stat:
+        path: "{{ results_dir }}/writes.csv"
+      register: writes_csv
+
+    # bin/plot writes its PNGs to a relative target/ dir, so run it from results/
+    # (with a target/ there) and the plots land beside the CSVs in results/target/.
+    - name: Generate throughput plots
+      ansible.builtin.shell: |
+        cd {{ results_dir }}
+        mkdir -p target
+        {{ remote_folder }}/bin/plot writes.csv reads.csv
+      args:
+        executable: /bin/bash
+      when: writes_csv.stat.exists
+
+    - name: Download benchmark CSVs
+      ansible.builtin.fetch:
+        src: "{{ results_dir }}/{{ item }}"
+        dest: "{{ dl_node }}/"
+        flat: true
+      loop:
+        - reads.csv
+        - writes.csv
+      ignore_errors: true
+
+    - name: Download throughput plots
+      ansible.builtin.fetch:
+        src: "{{ results_dir }}/target/{{ item }}"
+        dest: "{{ dl_node }}/"
+        flat: true
+      loop:
+        - writes-stacked.png
+        - reads-stacked.png
+        - writes-individual.png
+        - reads-individual.png
+      ignore_errors: true

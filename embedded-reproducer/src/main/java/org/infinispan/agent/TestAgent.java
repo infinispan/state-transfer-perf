@@ -42,7 +42,6 @@ import org.infinispan.distribution.ch.ConsistentHash;
 import org.infinispan.distribution.ch.impl.ConsistentHashFactory;
 import org.infinispan.distribution.ch.impl.DefaultConsistentHash;
 import org.infinispan.distribution.ch.impl.DefaultConsistentHashFactory;
-import org.infinispan.distribution.ch.impl.HistoryHintedRendezvousConsistentHashFactory;
 import org.infinispan.distribution.ch.impl.SyncConsistentHashFactory;
 import org.infinispan.factories.ComponentRegistry;
 import org.infinispan.manager.EmbeddedCacheManager;
@@ -150,7 +149,7 @@ final class TestAgent implements Agent {
       return switch (chFactory) {
          case "default" -> DefaultConsistentHashFactory.getInstance();
          case "sync" -> SyncConsistentHashFactory.getInstance();
-         case "history-hinted" -> HistoryHintedRendezvousConsistentHashFactory.getInstance();
+         //case "history-hinted" -> HistoryHintedRendezvousConsistentHashFactory.getInstance();
          default -> null;
       };
    }

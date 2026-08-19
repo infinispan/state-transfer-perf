@@ -48,7 +48,7 @@ stats datafile using (track_transfer($1, strcol(2))) nooutput
 
 if (transfer_start >= 0) {
     set object 1 rectangle from transfer_start, graph 0 to transfer_end, graph 1 \
-        fillcolor rgb "#FFE0E0" fillstyle solid 0.4 noborder behind
+        fillcolor rgb "#FFE0E0" fillstyle transparent solid 0.4 noborder front
     set label 1 "state transfer" at (transfer_start + transfer_end) / 2.0, graph 0.97 \
         center font ",9" tc rgb "#CC0000"
 }

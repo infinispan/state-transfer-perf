@@ -1,0 +1,3 @@
+*.pem
+*_inventory.yaml
+ansible.cfg

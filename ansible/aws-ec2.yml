@@ -1,0 +1,12 @@
+---
+# Provision (operation=create) or tear down (operation=delete) the AWS
+# resources for the state-transfer-perf benchmark cluster.
+#
+#   ansible-playbook aws-ec2.yml -e operation=create -e region=sa-east-1 -e test_cluster_size=4
+#   ansible-playbook aws-ec2.yml -e operation=delete -e region=sa-east-1
+- name: Provision or tear down the state-transfer-perf cluster
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  roles:
+    - aws_ec2

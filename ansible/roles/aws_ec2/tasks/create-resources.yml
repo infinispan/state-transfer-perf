@@ -1,0 +1,81 @@
+---
+- name: Detect control host public IP
+  ansible.builtin.command: curl -ks --ipv4 https://ifconfig.me
+  register: control_host_ip
+  changed_when: false
+
+- name: Create security group
+  amazon.aws.ec2_group:
+    name: "{{ cluster_name }}"
+    description: "state-transfer-perf benchmark cluster"
+    region: "{{ region }}"
+    rules:
+      - proto: tcp
+        ports: [22]
+        cidr_ip: "{{ cidr_ip }}"
+        rule_desc: "SSH from control host"
+      - proto: all
+        group_name: "{{ cluster_name }}"
+        rule_desc: "All traffic within the cluster"
+    rules_egress:
+      - proto: all
+        cidr_ip: 0.0.0.0/0
+  register: group
+
+- name: Create EC2 key pair
+  amazon.aws.ec2_key:
+    name: "{{ cluster_name }}"
+    region: "{{ region }}"
+  register: ec2_key
+
+- name: Save private key locally
+  ansible.builtin.copy:
+    content: "{{ ec2_key.key.private_key }}"
+    dest: "{{ playbook_dir }}/{{ cluster_name }}_{{ region }}.pem"
+    mode: "0600"
+  when: ec2_key.changed
+
+- name: Look up latest AMI
+  amazon.aws.ec2_ami_info:
+    region: "{{ region }}"
+    owners: amazon
+    filters:
+      name: "{{ test_ami_name }}"
+  register: ami_info
+
+- name: Select newest AMI
+  ansible.builtin.set_fact:
+    selected_ami: "{{ (ami_info.images | sort(attribute='creation_date') | last).image_id }}"
+
+- name: "Create {{ test_cluster_size }} EC2 instances"
+  amazon.aws.ec2_instance:
+    state: started
+    region: "{{ region }}"
+    name: "{{ cluster_name }}"
+    count: "{{ test_cluster_size }}"
+    instance_type: "{{ test_instance_type }}"
+    image_id: "{{ selected_ami }}"
+    key_name: "{{ cluster_name }}"
+    security_group: "{{ group.group_id }}"
+    placement_group: "{{ placement_group_name if placement_group_name | length > 0 else omit }}"
+    instance_initiated_shutdown_behavior: terminate
+    network:
+      assign_public_ip: true
+    volumes:
+      - device_name: "{{ test_volume_name }}"
+        ebs:
+          volume_size: "{{ test_volume_size }}"
+          delete_on_termination: true
+    user_data: |
+      #!/bin/bash
+      shutdown -h +120
+      echo "@reboot root shutdown -h +120" >> /etc/cron.d/self_destruct
+    wait: true
+  register: instance_info
+
+- name: Render inventory
+  ansible.builtin.template:
+    src: inventory.yaml.j2
+    dest: "{{ playbook_dir }}/{{ cluster_name }}_{{ region }}_inventory.yaml"
+  vars:
+    test_instances: "{{ instance_info.instances }}"
