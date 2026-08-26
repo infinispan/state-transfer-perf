@@ -1,17 +1,23 @@
 #!/bin/bash
+set -euo pipefail
 
-if [ "$#" -ne 2 ]; then
-    echo "Error: Invalid number of arguments." >&2
-    echo "Usage: $0 <writes_csv> <reads_csv>" >&2
-    exit 1
+# Renders whichever result CSVs are present in the current directory (run
+# from results/, see ansible/download.yml). --enable-load produces
+# writes.csv/reads.csv; --one-at-time (mutually exclusive with it) produces
+# scale-steps.csv instead -- so which plots come out depends on the run mode,
+# not on arguments.
+
+DIR=$(dirname "$0")
+mkdir -p target
+
+if [[ -f writes.csv && -f reads.csv ]]; then
+    gnuplot -c "$DIR/stacked.gp" writes.csv target/writes-stacked.png > /dev/null
+    gnuplot -c "$DIR/stacked.gp" reads.csv target/reads-stacked.png > /dev/null
+
+    gnuplot -c "$DIR/throughput.gp" writes.csv target/writes-individual.png > /dev/null
+    gnuplot -c "$DIR/throughput.gp" reads.csv target/reads-individual.png > /dev/null
 fi
 
-DIR=`dirname $0`
-writes_csv="$1"
-reads_csv="$2"
-
-gnuplot -c $DIR/stacked.gp $writes_csv target/writes-stacked.png > /dev/null
-gnuplot -c $DIR/stacked.gp $reads_csv target/reads-stacked.png > /dev/null
-
-gnuplot -c $DIR/throughput.gp $writes_csv target/writes-individual.png > /dev/null
-gnuplot -c $DIR/throughput.gp $reads_csv target/reads-individual.png > /dev/null
+if [[ -f scale-steps.csv ]]; then
+    gnuplot -c "$DIR/scale-steps.gp" scale-steps.csv target/scale-steps.png > /dev/null
+fi

@@ -81,40 +81,56 @@
         state: directory
       delegate_to: localhost
 
+    # --enable-load writes reads.csv/writes.csv; --one-at-time (mutually
+    # exclusive with it) writes scale-steps.csv instead. bin/plot auto-detects
+    # which of these are present, so either one is enough to run it -- CSV/PNG
+    # downloads themselves use find+fetch so they pick up whatever it produced.
     - name: Check the benchmark CSVs were produced
       ansible.builtin.stat:
         path: "{{ results_dir }}/writes.csv"
       register: writes_csv
+
+    - name: Check the scale-steps CSV was produced
+      ansible.builtin.stat:
+        path: "{{ results_dir }}/scale-steps.csv"
+      register: scale_steps_csv
 
     # bin/plot writes its PNGs to a relative target/ dir, so run it from results/
     # (with a target/ there) and the plots land beside the CSVs in results/target/.
     - name: Generate throughput plots
       ansible.builtin.shell: |
         cd {{ results_dir }}
-        mkdir -p target
-        {{ remote_folder }}/bin/plot writes.csv reads.csv
+        {{ remote_folder }}/bin/plot
       args:
         executable: /bin/bash
-      when: writes_csv.stat.exists
+      when: writes_csv.stat.exists or scale_steps_csv.stat.exists
+
+    - name: Find benchmark CSVs
+      ansible.builtin.find:
+        paths: "{{ results_dir }}"
+        patterns: "*.csv"
+      register: benchmark_csvs
 
     - name: Download benchmark CSVs
       ansible.builtin.fetch:
-        src: "{{ results_dir }}/{{ item }}"
+        src: "{{ item.path }}"
         dest: "{{ dl_node }}/"
         flat: true
-      loop:
-        - reads.csv
-        - writes.csv
-      ignore_errors: true
+      loop: "{{ benchmark_csvs.files }}"
+      loop_control:
+        label: "{{ item.path }}"
+
+    - name: Find throughput plots
+      ansible.builtin.find:
+        paths: "{{ results_dir }}/target"
+        patterns: "*.png"
+      register: throughput_plots
 
     - name: Download throughput plots
       ansible.builtin.fetch:
-        src: "{{ results_dir }}/target/{{ item }}"
+        src: "{{ item.path }}"
         dest: "{{ dl_node }}/"
         flat: true
-      loop:
-        - writes-stacked.png
-        - reads-stacked.png
-        - writes-individual.png
-        - reads-individual.png
-      ignore_errors: true
+      loop: "{{ throughput_plots.files }}"
+      loop_control:
+        label: "{{ item.path }}"

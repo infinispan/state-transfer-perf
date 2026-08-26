@@ -24,8 +24,15 @@
 
     # Cluster / scenario knobs (coordinator only). cluster_size defaults to the
     # number of provisioned instances (the final cluster size).
+    #
+    # one_at_time drives ControlHandler.oneAtATimeScale() instead of the default
+    # single bulk jump: it starts from a single node and scales up to scale_size
+    # one member at a time, measuring each state-transfer step individually. It
+    # is mutually exclusive with --enable-load (the harness rejects both being
+    # set), so initial_size defaults to 1 -- not N-1 -- when it's enabled.
+    one_at_time: false
     cluster_size: "{{ groups['instances'] | length }}"
-    initial_size: "{{ (groups['instances'] | length) - 1 }}"
+    initial_size: "{{ 1 if (one_at_time | bool) else (groups['instances'] | length) - 1 }}"
     scale_size: "{{ groups['instances'] | length }}"
     ch_factory: sync           # default | sync | history-hinted
     num_keys: 100000
@@ -100,8 +107,8 @@
             + (['--first',
                 '-is ' ~ initial_size,
                 '-ss ' ~ scale_size,
-                '--enable-load',
                 '-o ' ~ results_dir]
+               + (['--one-at-time'] if one_at_time | bool else ['--enable-load'])
                if inventory_hostname in groups['coordinator'] else [])
           }}
 

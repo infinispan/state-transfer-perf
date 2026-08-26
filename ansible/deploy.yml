@@ -20,6 +20,18 @@
 
   tasks:
     # --- Dependency installation (setup only) ---
+    - name: Prepare Debian-based package managers
+      when: setup | bool and ansible_facts['os_family'] == 'Debian'
+      become: true
+      block:
+        - name: Enable Universe repository (Ubuntu)
+          ansible.builtin.command: add-apt-repository -y universe
+          changed_when: false
+
+        - name: Update apt cache (Debian/Ubuntu)
+          ansible.builtin.apt:
+            update_cache: true
+
     - name: Install system packages
       ansible.builtin.package:
         name: "{{ item }}"

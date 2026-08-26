@@ -3,6 +3,7 @@ package org.infinispan;
 import java.util.concurrent.CompletionStage;
 
 import org.infinispan.agent.AgentFactory;
+import org.infinispan.distribution.ch.ConsistentHash;
 
 public interface Agent {
 
@@ -13,6 +14,10 @@ public interface Agent {
     CompletionStage<Long> waitDataRehash();
 
     void showOccupancy();
+
+    ConsistentHash getConsistentHash();
+
+    int logSegmentMovement(ConsistentHash before);
 
     CompletionStage<Metric> warmup();
 

@@ -21,7 +21,7 @@ if (exists("ARG2")) {
 
 # --- Output Configuration ---
 # Set the output format and file name from variables.
-set terminal pngcairo size 1920,1080 enhanced font 'Verdana,10'
+set terminal pngcairo size 3840,2160 enhanced font 'Verdana,20'
 set output outputfile
 
 # --- General Plot Styling ---
@@ -47,10 +47,11 @@ track_transfer(t, phase) = (phase eq "transfer" ? \
 stats datafile using (track_transfer($1, strcol(2))) nooutput
 
 if (transfer_start >= 0) {
+    transfer_duration = transfer_end - transfer_start
     set object 1 rectangle from transfer_start, graph 0 to transfer_end, graph 1 \
         fillcolor rgb "#FFE0E0" fillstyle transparent solid 0.4 noborder front
-    set label 1 "state transfer" at (transfer_start + transfer_end) / 2.0, graph 0.97 \
-        center font ",9" tc rgb "#CC0000"
+    set label 1 sprintf("state transfer (%.1fs)", transfer_duration) at (transfer_start + transfer_end) / 2.0, graph 0.97 \
+        center font ",18" tc rgb "#CC0000"
 }
 
 # Fix: Use filledcurves with a lower and upper bound for true stacking

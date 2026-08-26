@@ -46,6 +46,9 @@ public class Main {
             @Option(names = "--enable-load", description = "Enable load test before scaling. (${DEFAULT-VALUE})", defaultValue = "false")
             protected boolean includeLoad;
 
+            @Option(names = "--one-at-time", description = "Scale from the initial size to --scale-size one member at a time, measuring each state-transfer step individually. Mutually exclusive with --enable-load. (${DEFAULT-VALUE})", defaultValue = "false")
+            protected boolean oneAtATime;
+
             @Option(names = "--profiling", description = "Enables profiling with async-profiler. (${DEFAULT-VALUE})", defaultValue = "false")
             protected boolean enableProfiling;
 
@@ -77,6 +80,10 @@ public class Main {
                 return includeLoad;
             }
 
+            public boolean isOneAtATime() {
+                return oneAtATime;
+            }
+
             public boolean isProfilingEnabled() {
                 return enableProfiling;
             }
@@ -89,6 +96,7 @@ public class Main {
                         ", initialSize=" + initialSize +
                         ", scaleSize=" + scaleToSize +
                         ", includeLoad=" + includeLoad +
+                        ", oneAtATime=" + oneAtATime +
                         ", controller=" + controller +
                         ", outputFile=" + outputFile +
                         ", enableProfiling=" + enableProfiling +
@@ -191,6 +199,11 @@ public class Main {
         @Override
         public Integer call() {
             LOG.info("Starting node with: {} -- {}", control, agent);
+
+            if (control.isOneAtATime() && control.isIncludeLoad()) {
+                LOG.error("--one-at-time and --enable-load are mutually exclusive");
+                return 3;
+            }
 
             Control c;
             try {

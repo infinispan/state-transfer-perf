@@ -6,6 +6,9 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletionStage;
@@ -21,6 +24,7 @@ import org.infinispan.Agent;
 import org.infinispan.Main;
 import org.infinispan.Metric;
 import org.infinispan.agent.AgentFactory;
+import org.infinispan.distribution.ch.ConsistentHash;
 import org.infinispan.util.AsyncProfilerWrapper;
 import org.jgroups.Address;
 import org.jgroups.JChannel;
@@ -75,30 +79,35 @@ public class ControlHandler implements Receiver {
       }
 
       agent.init();
-      LOG.info("Initial cluster scale to {}", configuration.getInitialSize());
-      boolean fullScale = configuration.getInitialSize() < 0;
 
-      if (fullScale) {
-         agent.populate();
-         scale(configuration.getClusterSize(), Duration.ofDays(1));
+      if (configuration.isOneAtATime()) {
+         oneAtATimeScale();
       } else {
-         scale(configuration.getInitialSize(), Duration.ofDays(1));
-         agent.populate();
-      }
+         LOG.info("Initial cluster scale to {}", configuration.getInitialSize());
+         boolean fullScale = configuration.getInitialSize() < 0;
 
-      agent.showOccupancy();
-
-      if (configuration.isIncludeLoad()) {
-         LOG.info("Perform load test");
-         loadTest(ProtocolStep.WARMUP, agent.configuration().getWarmupDuration().multipliedBy(2), false);
-         loadTest(ProtocolStep.EXECUTE, agent.configuration().getTestDuration().multipliedBy(2), !fullScale);
-      } else {
-         if (!fullScale) {
-            scale(configuration.getScaleToSize(), Duration.ofDays(1));
+         if (fullScale) {
+            agent.populate();
+            scale(configuration.getClusterSize(), Duration.ofDays(1));
+         } else {
+            scale(configuration.getInitialSize(), Duration.ofDays(1));
+            agent.populate();
          }
-      }
 
-      agent.showOccupancy();
+         agent.showOccupancy();
+
+         if (configuration.isIncludeLoad()) {
+            LOG.info("Perform load test");
+            loadTest(ProtocolStep.WARMUP, agent.configuration().getWarmupDuration().multipliedBy(2), false);
+            loadTest(ProtocolStep.EXECUTE, agent.configuration().getTestDuration().multipliedBy(2), !fullScale);
+         } else {
+            if (!fullScale) {
+               scale(configuration.getScaleToSize(), Duration.ofDays(1));
+            }
+         }
+
+         agent.showOccupancy();
+      }
 //      try {
 //         Thread.sleep(300_000);
 //      } catch (InterruptedException e) {
@@ -157,19 +166,20 @@ public class ControlHandler implements Receiver {
       return completed;
    }
 
-   private void scale(int size, Duration timeout) {
+   private ScaleOutcome scale(int size, Duration timeout) {
       scaleCollector.reset(channel.view().getMembers());
 
       AsyncProfilerWrapper profiler =  AsyncProfilerWrapper.create("coord-" + channel.address().toString());
       if (configuration.isProfilingEnabled()) {
          profiler.start();
       }
+      ConsistentHash chBefore = agent.getConsistentHash();
       CompletionStage<Long> local = agent.waitDataRehash();
       try {
          send(null, ProtocolStep.SCALE, size);
       } catch (Throwable t) {
          LOG.error("Failed to scale to {} members", size, t);
-         return;
+         return ScaleOutcome.EMPTY;
       }
 
       long v = 0;
@@ -187,6 +197,13 @@ public class ControlHandler implements Receiver {
          profiler.stop();
       }
 
+      int lostSegments = agent.logSegmentMovement(chBefore);
+
+      // Snapshot the per-member replies -- in particular the newly joining member's own
+      // init duration -- before the coordinator's entry below overwrites its own reply
+      // with its actual rehash-completion time. Both are meaningful and distinct.
+      Map<Address, Long> perMemberNs = new HashMap<>(scaleCollector.getResults());
+
       scaleCollector.add(channel.address(), v);
       StringBuilder sb = new StringBuilder("Scaling cluster summary:").append(System.lineSeparator());
       for (Map.Entry<Address, Long> entry : scaleCollector.getResults().entrySet()) {
@@ -197,6 +214,90 @@ public class ControlHandler implements Receiver {
                .append(System.lineSeparator());
       }
       LOG.info(sb);
+
+      return new ScaleOutcome(v, perMemberNs, lostSegments);
+   }
+
+   private record ScaleOutcome(long coordinatorRehashNs, Map<Address, Long> perMemberNs, int lostSegments) {
+      private static final ScaleOutcome EMPTY = new ScaleOutcome(0L, Map.of(), 0);
+   }
+
+   private record ScaleStep(int fromSize, int toSize, double startSeconds, double endSeconds,
+                             Address joinerAddress, double joinerInitSeconds, double coordinatorRehashSeconds,
+                             int lostSegments) {
+      double durationSeconds() {
+         return endSeconds - startSeconds;
+      }
+   }
+
+   private void oneAtATimeScale() {
+      int from = configuration.getInitialSize() > 0 ? configuration.getInitialSize() : 1;
+      int to = configuration.getScaleToSize() > 0 ? configuration.getScaleToSize() : configuration.getClusterSize();
+
+      // The coordinator's own agent is already initialized above in execute(), and it
+      // always occupies view index 1. When from == 1 there is nobody left to bring in
+      // yet, so broadcasting SCALE(1) would wait forever for a rehash event that can
+      // never fire -- no topology change actually happens. Only call scale() here when
+      // from genuinely requires other members to join first.
+      if (from > 1) {
+         scale(from, Duration.ofDays(1));
+      }
+      agent.populate();
+      agent.showOccupancy();
+
+      LOG.info("Starting one-at-time scaling: {} -> {}", from, to);
+      long totalStartNs = System.nanoTime();
+      List<ScaleStep> steps = new ArrayList<>();
+
+      for (int size = from + 1; size <= to; size++) {
+         Address joinerAddress = channel.view().getMembers().get(size - 1);
+
+         long stepStartNs = System.nanoTime();
+         ScaleOutcome outcome = scale(size, Duration.ofDays(1));
+         long stepEndNs = System.nanoTime();
+
+         double startSeconds = (stepStartNs - totalStartNs) / 1_000_000_000.0;
+         double endSeconds = (stepEndNs - totalStartNs) / 1_000_000_000.0;
+         double coordinatorRehashSeconds = outcome.coordinatorRehashNs() / 1_000_000_000.0;
+         double joinerInitSeconds = outcome.perMemberNs().getOrDefault(joinerAddress, 0L) / 1_000_000_000.0;
+
+         steps.add(new ScaleStep(size - 1, size, startSeconds, endSeconds, joinerAddress, joinerInitSeconds,
+               coordinatorRehashSeconds, outcome.lostSegments()));
+      }
+
+      long totalNs = System.nanoTime() - totalStartNs;
+      LOG.info("Completed scaling {} -> {} in {}", from, to, Util.printTime(totalNs, TimeUnit.NANOSECONDS));
+
+      agent.showOccupancy();
+
+      if (configuration.getOutputFile() != null) {
+         writeScaleStepsToFile(steps);
+      }
+   }
+
+   private void writeScaleStepsToFile(List<ScaleStep> steps) {
+      Path dataDirectory = Path.of(configuration.getOutputFile());
+      if (!Files.isDirectory(dataDirectory)) {
+         LOG.warn("Output path {} is not a directory. Skipping file write", configuration.getOutputFile());
+         return;
+      }
+
+      LOG.info("Writing scale-step results to {}", configuration.getOutputFile());
+      try (BufferedWriter writer = new BufferedWriter(new FileWriter(dataDirectory.resolve("scale-steps.csv").toFile()))) {
+         writer.write("Step,FromSize,ToSize,StartSeconds,EndSeconds,DurationSeconds,CoordinatorRehashSeconds,JoinerAddress,JoinerInitSeconds,LostSegments");
+         writer.newLine();
+
+         int step = 1;
+         for (ScaleStep s : steps) {
+            writer.write(String.format("%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%s,%.3f,%d",
+                  step++, s.fromSize(), s.toSize(), s.startSeconds(), s.endSeconds(),
+                  s.durationSeconds(), s.coordinatorRehashSeconds(), s.joinerAddress(), s.joinerInitSeconds(),
+                  s.lostSegments()));
+            writer.newLine();
+         }
+      } catch (IOException e) {
+         throw new RuntimeException(e);
+      }
    }
 
    private void collectResults(Map<Address, Metric> results, TimeWindow scaleTimeWindow) {

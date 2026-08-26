@@ -4,6 +4,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -42,6 +43,7 @@ import org.infinispan.distribution.ch.ConsistentHash;
 import org.infinispan.distribution.ch.impl.ConsistentHashFactory;
 import org.infinispan.distribution.ch.impl.DefaultConsistentHash;
 import org.infinispan.distribution.ch.impl.DefaultConsistentHashFactory;
+import org.infinispan.distribution.ch.impl.HistoryHintedRendezvousConsistentHashFactory;
 import org.infinispan.distribution.ch.impl.SyncConsistentHashFactory;
 import org.infinispan.factories.ComponentRegistry;
 import org.infinispan.manager.EmbeddedCacheManager;
@@ -145,11 +147,40 @@ final class TestAgent implements Agent {
       }
    }
 
+   @Override
+   public ConsistentHash getConsistentHash() {
+      if (caches.isEmpty()) return null;
+
+      DistributionManager dm = ComponentRegistry.componentOf(caches.get(0), DistributionManager.class);
+      return dm.getCacheTopology().getCurrentCH();
+   }
+
+   @Override
+   public int logSegmentMovement(ConsistentHash before) {
+      if (before == null) return 0;
+
+      ConsistentHash after = getConsistentHash();
+      if (after == null) return 0;
+
+      int lost = 0;
+      for (int s = 0; s < before.getNumSegments(); s++) {
+         Set<Address> beforeOwners = new HashSet<>(before.locateOwnersForSegment(s));
+         Set<Address> afterOwners = new HashSet<>(after.locateOwnersForSegment(s));
+         if (!beforeOwners.equals(afterOwners)) {
+            lost++;
+         }
+      }
+
+      LOG.info("Effective data transfer: {}/{} segments changed owners (excluding primary/backup reorders)",
+            lost, before.getNumSegments());
+      return lost;
+   }
+
    private ConsistentHashFactory<DefaultConsistentHash> resolveChFactory(String chFactory) {
       return switch (chFactory) {
          case "default" -> DefaultConsistentHashFactory.getInstance();
          case "sync" -> SyncConsistentHashFactory.getInstance();
-         //case "history-hinted" -> HistoryHintedRendezvousConsistentHashFactory.getInstance();
+         case "history-hinted" -> HistoryHintedRendezvousConsistentHashFactory.getInstance();
          default -> null;
       };
    }

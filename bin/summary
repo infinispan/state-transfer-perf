@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Aggregates scale-steps.csv across multiple --one-at-time runs of the same
+# configuration into a single per-step summary (mean/min/max), to smooth out
+# run-to-run variability instead of eyeballing one run's chart at a time.
+#
+#   ./bin/summary <runs-dir>
+#   ./bin/summary ansible/data/20260826/sync
+#
+# <runs-dir> is expected to hold one subdirectory per run (e.g. timestamps
+# like 0815/0818/0820), each laid out the same way bin/plot expects -- this
+# just needs to find one scale-steps.csv per run anywhere underneath it.
+#
+# Writes scale-steps-summary.csv and scale-steps-summary.png into <runs-dir>.
+
+usage() {
+    echo "Usage: $0 <runs-dir>"
+    echo "  Aggregate scale-steps.csv across every run under <runs-dir> into one summary chart."
+    echo "  Example: $0 ansible/data/20260826/sync"
+    exit 1
+}
+
+[[ $# -lt 1 ]] && usage
+RUNS_DIR="$1"
+[[ ! -d "$RUNS_DIR" ]] && echo "Error: '$RUNS_DIR' is not a directory" && exit 1
+
+command -v gnuplot >/dev/null 2>&1 || { echo "Error: gnuplot not found"; exit 1; }
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPRO_BIN="$SCRIPT_DIR/../embedded-reproducer/bin"
+
+mapfile -t CSVS < <(find "$RUNS_DIR" -name "scale-steps.csv" | sort)
+if [[ ${#CSVS[@]} -eq 0 ]]; then
+    echo "Error: no scale-steps.csv found under $RUNS_DIR"
+    exit 1
+fi
+
+echo "Found ${#CSVS[@]} run(s):"
+printf '  %s\n' "${CSVS[@]}"
+
+OUT_CSV="$RUNS_DIR/scale-steps-summary.csv"
+OUT_PNG="$RUNS_DIR/scale-steps-summary.png"
+
+# Steps are matched across runs by (FromSize,ToSize), not raw Step number --
+# that's the identity that actually matters if a run were ever missing a step.
+awk -F, '
+FNR == 1 { next }
+{
+    key = $2 "," $3
+    if (!(key in seen)) { order[++n] = key; seen[key] = 1 }
+
+    count[key]++
+    rehashSum[key] += $7
+    if (!(key in rehashMin) || $7 < rehashMin[key]) rehashMin[key] = $7
+    if (!(key in rehashMax) || $7 > rehashMax[key]) rehashMax[key] = $7
+
+    joinSum[key] += $9
+    if (!(key in joinMin) || $9 < joinMin[key]) joinMin[key] = $9
+    if (!(key in joinMax) || $9 > joinMax[key]) joinMax[key] = $9
+
+    segSum[key] += $10
+    if (!(key in segMin) || $10 < segMin[key]) segMin[key] = $10
+    if (!(key in segMax) || $10 > segMax[key]) segMax[key] = $10
+}
+END {
+    print "Step,Label,FromSize,ToSize,Runs,CoordinatorRehashMean,CoordinatorRehashMin,CoordinatorRehashMax,JoinerInitMean,JoinerInitMin,JoinerInitMax,LostSegmentsMean,LostSegmentsMin,LostSegmentsMax"
+    for (i = 1; i <= n; i++) {
+        key = order[i]
+        split(key, parts, ",")
+        c = count[key]
+        printf "%d,%s->%s,%s,%s,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.1f,%d,%d\n", \
+            i, parts[1], parts[2], parts[1], parts[2], c, \
+            rehashSum[key]/c, rehashMin[key], rehashMax[key], \
+            joinSum[key]/c, joinMin[key], joinMax[key], \
+            segSum[key]/c, segMin[key], segMax[key]
+    }
+}
+' "${CSVS[@]}" > "$OUT_CSV"
+
+echo "Wrote $OUT_CSV"
+
+gnuplot -c "$REPRO_BIN/summary.gp" "$OUT_CSV" "$OUT_PNG"
+echo "Done."
